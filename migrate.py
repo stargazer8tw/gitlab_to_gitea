@@ -15,7 +15,10 @@ import pytz
 import gitlab  # pip install python-gitlab
 import gitlab.v4.objects
 import pygitea # pip install pygitea (https://github.com/h44z/pygitea)
+from dotenv import load_dotenv
+from packaging.version import Version
 
+load_dotenv()  # take environment variables
 SCRIPT_VERSION = "1.0"
 GLOBAL_ERROR_COUNT = 0
 
@@ -25,24 +28,24 @@ GLOBAL_ERROR_COUNT = 0
 
 # Gitea user to use as a fallback for groups
 # for cases where the user's permissions are too limited to access group member details on GitLab.
-GITEA_FALLBACK_GROUP_MEMBER = os.getenv('GITEA_FALLBACK_GROUP_MEMBER', 'gitea_admin')
+GITEA_FALLBACK_GROUP_MEMBER = os.getenv('GITEA_FALLBACK_GROUP_MEMBER', '')
 
 REPOSITORY_MIRROR = (os.getenv('REPOSITORY_MIRROR', 'false')) == 'true' # if true, the repository will be mirrored
-GITLAB_URL = os.getenv('GITLAB_URL', 'https://gitlab.source.com')
+GITLAB_URL = os.getenv('GITLAB_URL', '')
 GITLAB_API_BASEURL = GITLAB_URL + '/api/v4'
-GITLAB_TOKEN = os.getenv('GITLAB_TOKEN', 'gitlab token')
+GITLAB_TOKEN = os.getenv('GITLAB_TOKEN', '')
 
 # needed to clone the repositories, keep empty to try publickey (untested)
-GITLAB_ADMIN_USER = os.getenv('GITLAB_ADMIN_USER', 'admin username')
-GITLAB_ADMIN_PASS = os.getenv('GITLAB_ADMIN_PASS', 'admin password')
+GITLAB_ADMIN_USER = os.getenv('GITLAB_ADMIN_USER', '')
+GITLAB_ADMIN_PASS = os.getenv('GITLAB_ADMIN_PASS', '')
 
 if GITLAB_URL == 'https://gitlab.com/' and GITLAB_ADMIN_USER == '' and GITLAB_ADMIN_PASS == '':
     # see https://forum.gitlab.com/t/how-to-git-clone-via-https-with-personal-access-token-in-private-project/43418/4
     GITLAB_ADMIN_USER = 'oauth2'
     GITLAB_ADMIN_PASS = GITLAB_TOKEN
-GITEA_URL = os.getenv('GITEA_URL','https://gitea.dest.com')
+GITEA_URL = os.getenv('GITEA_URL','')
 GITEA_API_BASEURL = GITEA_URL + '/api/v1'
-GITEA_TOKEN = os.getenv('GITEA_TOKEN', 'gitea token')
+GITEA_TOKEN = os.getenv('GITEA_TOKEN', '')
 
 # For migrating from a self-hosted gitlab instance, use MIGRATE_BY_GROUPS=0
 # For migrating from the global gitlab.com, use MIGRATE_BY_GROUPS=1 which
@@ -58,7 +61,7 @@ GITLAB_ARCHIVE_MIGRATED_PROJECTS = (os.getenv('GITLAB_ARCHIVE_MIGRATED_PROJECTS'
 # CONFIG SECTION END
 #######################
 
-
+gl_version = Version('1.0.0')
 def main():
     print_color(bcolors.HEADER, "---=== Gitlab to Gitea migration ===---")
     print("Version: " + SCRIPT_VERSION)
@@ -67,9 +70,11 @@ def main():
     # private token or personal token authentication
     gl = gitlab.Gitlab(GITLAB_URL, private_token=GITLAB_TOKEN)
     gl.auth()
+    # gl.enable_debug()
     assert(isinstance(gl.user, gitlab.v4.objects.CurrentUser))
     print_info("Connected to Gitlab, version: " + str(gl.version()))
-
+    global gl_version
+    gl_version = Version(str(gl.version()[0]))
     gt = pygitea.API(GITEA_URL, token=GITEA_TOKEN)
     gt_version = gt.get('/version').json()
     print_info("Connected to Gitea, version: " + str(gt_version['version']))
@@ -90,7 +95,7 @@ def main():
 
     print('Gathering projects and users...')
     users: List[gitlab.v4.objects.User] = []
-    groups: List[gitlab.v4.objects.Group] = gl.groups.list(all=True)
+    groups: List[gitlab.v4.objects.Group] = gl.groups.list(all=True, sort='asc')
     projects: List[gitlab.v4.objects.Project] = []
 
     if MIGRATE_BY_GROUPS:
@@ -132,8 +137,8 @@ def main():
             projects.append(project)
 
     else:
-        users = gl.users.list(all=True)
-        projects = gl.projects.list(all=True)
+        users = gl.users.list(all=True, sort='asc')
+        projects = gl.projects.list(all=True, sort='asc')
 
     print('Gathering projects and users...done')
 
@@ -142,6 +147,11 @@ def main():
 
     # IMPORT PROJECTS
     import_projects(gl, gt, projects)
+
+    export_gitea_insert_action_sql(gt)
+
+    # disable user must run after import project
+    update_user_settings(gt, users)
 
     print()
     if GLOBAL_ERROR_COUNT == 0:
@@ -169,8 +179,7 @@ def get_group_labels(gitea_api: pygitea, group: string) -> []:
     if label_response.ok:
         existing_labels = label_response.json()
     else:
-        print_error("Failed to load existing labels for group " + group + "! " + label_response.text)
-
+        print_warning("Failed to load existing labels for group " + group + "! " + label_response.text)
     return existing_labels
 
 def get_merged_labels(gitea_api: pygitea, owner: string, repo: string) -> []:
@@ -493,9 +502,20 @@ def _import_project_issues(gitea_api: pygitea, project_id, issues: [gitlab.v4.ob
     # reload all existing milestones and labels, needed for assignment in issues
     existing_milestones = get_milestones(gitea_api, owner, repo)
     existing_labels = get_merged_labels(gitea_api, owner, repo)
-
-    org_members = [member['login'] for member in json.loads(gitea_api.get(f'/orgs/{owner}/members').text)]
-
+    org_members = []
+    try:
+        members_response = gitea_api.get(f'/orgs/{owner}/members')
+        if members_response.ok:
+            members_data = members_response.json()
+            if isinstance(members_data, list):
+                org_members = [member['login'] for member in members_data if 'login' in member]
+            else:
+                print_warning(f"Unexpected response format for org members: {type(members_data)}")
+        else:
+            print_warning(f"Failed to get org members for {owner}: {members_response.text}")
+    except Exception as e:
+        print_warning(f"Error getting org members for {owner}: {str(e)}")
+        org_members = []
     for issue in issues:
         print("_import_project_issues" +  issue.title + " with owner: " + owner + ", repo: "+ repo)
         notes: List[gitlab.v4.objects.ProjectIssueNote] = sorted(issue.notes.list(all=True), key=lambda x: x.created_at)
@@ -521,7 +541,7 @@ def _import_project_issues(gitea_api: pygitea, project_id, issues: [gitlab.v4.ob
             labels = [label['id'] for label in existing_labels if label['name'] in issue.labels]
 
             created_at_utc = dateutil.parser.parse(issue.created_at)
-            created_at_local = created_at_utc.astimezone(pytz.timezone('Europe/Berlin')).strftime('%d.%m.%Y %H:%M')
+            created_at_local = created_at_utc.astimezone(pytz.timezone('Asia/Taipei')).strftime('%d.%m.%Y %H:%M')
             body = f"Created at: {created_at_local}\n\n{issue.description}"
             body = replace_issue_links(body, GITLAB_URL, GITEA_URL)
 
@@ -529,7 +549,7 @@ def _import_project_issues(gitea_api: pygitea, project_id, issues: [gitlab.v4.ob
             if issue.author['username'] in org_members:
                 params['sudo'] = issue.author['username']
             else:
-                body = f"Autor: {issue.author['name']}\n\n{body}"
+                body = f"Author: {issue.author['name']}\n\n{body}"
 
 
             import_response: requests.Response = gitea_api.post("/repos/" + owner + "/" + repo + "/issues", json={
@@ -605,7 +625,7 @@ def _import_issue_comments(gitea_api: pygitea, project_id, issue, owner: string,
 
         if not existing_comment:
             created_at_utc = dateutil.parser.parse(note.created_at)
-            created_at_local = created_at_utc.astimezone(pytz.timezone('Europe/Berlin')).strftime('%d.%m.%Y %H:%M')
+            created_at_local = created_at_utc.astimezone(pytz.timezone('Asia/Taipei')).strftime('%d.%m.%Y %H:%M')
             body = f"{note.body}\n\n{created_at_local}"
             body = replace_issue_links(body, GITLAB_URL, GITEA_URL)
             
@@ -613,7 +633,7 @@ def _import_issue_comments(gitea_api: pygitea, project_id, issue, owner: string,
             if note.author['username'] in org_members:
                 params['sudo'] = note.author['username']
             else:
-                body = f"Autor: {note.author['name']}\n\n{body}"
+                body = f"Author: {note.author['name']}\n\n{body}"
 
             import_response: requests.Response = gitea_api.post("/repos/" + owner + "/" + repo + "/issues/" + str(issue['number']) + "/comments", json={
                 "body": body,
@@ -675,8 +695,9 @@ def _import_issue_comments(gitea_api: pygitea, project_id, issue, owner: string,
 def _import_project_repo(gitea_api: pygitea, project: gitlab.v4.objects.Project):
     if not repo_exists(gitea_api, name_clean(project.namespace['name']), name_clean(project.name)):
         clone_url = project.http_url_to_repo
-        if GITLAB_ADMIN_PASS == '' and GITLAB_ADMIN_USER == '':
-            clone_url = project.ssh_url_to_repo
+        # ssh_url is not working in gitea, see https://github.com/go-gitea/gitea/issues/1635
+        # if GITLAB_ADMIN_PASS == '' and GITLAB_ADMIN_USER == '':
+        #     clone_url = project.ssh_url_to_repo
         private = project.visibility == 'private' or project.visibility == 'internal'
 
         # Load the owner (users and groups can both be fetched using the /users/ endpoint)
@@ -737,7 +758,7 @@ def _import_project_repo_collaborators(gitea_api: pygitea, collaborators: [gitla
 
 
 def _import_users(gitea_api: pygitea, users: [gitlab.v4.objects.User], notify: bool = False):
-    with open('created_users.txt', 'a') as f:
+    with open('/tmp/gitlab_to_gitea/created_users.txt', 'a') as f:
         for user in users:
             keys: [gitlab.v4.objects.UserKey] = user.keys.list(all=True)
 
@@ -745,14 +766,19 @@ def _import_users(gitea_api: pygitea, users: [gitlab.v4.objects.User], notify: b
             print("Found " + str(len(keys)) + " public keys for user " + user.username)
 
             if not user_exists(gitea_api, user.username):
-                tmp_password = 'Tmp1!' + ''.join(random.choices(string.ascii_uppercase + string.digits, k=10))
 
                 tmp_email = user.username + '@noemail-git.local'  # Some gitlab instances do not publish user emails
                 try:
                     tmp_email = user.email
                 except AttributeError:
                     pass
+                if user.state == 'active':
+                    tmp_password = tmp_email
+                else:
+                    tmp_password = 'Tmp1!' + ''.join(random.choices(string.ascii_uppercase + string.digits, k=10))
+                created_at = dateutil.parser.parse(user.created_at).strftime('%Y-%m-%dT%H:%M:%SZ')
                 import_response: requests.Response = gitea_api.post("/admin/users", json={
+                    "created_at": created_at,
                     "email": tmp_email,
                     "full_name": user.name,
                     "login_name": user.username,
@@ -760,7 +786,9 @@ def _import_users(gitea_api: pygitea, users: [gitlab.v4.objects.User], notify: b
                     "send_notify": notify,
                     "source_id": 0, # local user
                     "username": user.username,
-                    "visibility": "internal"
+                    "visibility": "limited", # internal to limited
+                    "must_change_password": True,
+                    "restricted": user.state != 'active'
                 })
                 if import_response.ok:
                     print_info("User " + user.username + " imported, temporary password: " + tmp_password)
@@ -787,9 +815,38 @@ def _import_users(gitea_api: pygitea, users: [gitlab.v4.objects.User], notify: b
             _import_user_keys(gitea_api, keys, user)
 
 
+def update_user_settings(gitea_api: pygitea, users: [gitlab.v4.objects.User], notify: bool = False):
+    for user in users:
+        keys: [gitlab.v4.objects.UserKey] = user.keys.list(all=True)
+
+        print("Disable user " + user.username + ", " + user.state)
+        if user.state != 'active':
+            import_response: requests.Response = gitea_api.patch("/admin/users/" + user.username, json={
+                "login_name": user.username,
+                "active": False,
+                "prohibit_login": True,
+                "source_id": 0
+            })
+            if import_response.ok:
+                print_info("Disable User " + user.username + " updated.")
+            else:
+                print_error("Disable User " + user.username + " update failed: " + import_response.text)
+        elif user.is_admin:
+            import_response: requests.Response = gitea_api.patch("/admin/users/" + user.username, json={
+                "login_name": user.username,
+                "admin": True,
+                "source_id": 0
+            })
+            if import_response.ok:
+                print_info("Enable Admin User " + user.username + " updated.")
+            else:
+                print_error("Enable Admin User " + user.username + " update failed: " + import_response.text)
+
 def _import_user_keys(gitea_api: pygitea, keys: [gitlab.v4.objects.UserKey], user: gitlab.v4.objects.User):
     for key in keys:
         if not user_key_exists(gitea_api, user.username, key.title):
+            # Public key Invalid key content: key length is not enough: got 2048, needs 3071"
+            # GITEA__server__MINIMUM_KEY_SIZE_CHECK = false
             import_response: requests.Response = gitea_api.post("/admin/users/" + user.username + "/keys", json={
                 "key": key.key,
                 "read_only": True,
@@ -804,8 +861,16 @@ def _import_user_keys(gitea_api: pygitea, keys: [gitlab.v4.objects.UserKey], use
 def _import_groups(gitea_api: pygitea, groups: [gitlab.v4.objects.Group]):
     for group in groups:
         try:
-            members: [gitlab.v4.objects.GroupMember] = group.members_all.list(all=True)
-            labels: [gitlab.v4.objects.GroupLabel] = group.labels.list(all=True)
+            # GitLab API endpoint /groups/:id/members/all has been available since GitLab 12.4
+            if gl_version >= Version("12.4.0"):
+                members: [gitlab.v4.objects.GroupMember] = group.members_all.list(all=True)
+            else:
+                members: [gitlab.v4.objects.GroupMember] = group.members.list(all=True)
+            # GitLab versions starting from 11.8 support API endpoints for managing group
+            if gl_version >= Version("11.8.0"):
+                labels: [gitlab.v4.objects.GroupLabel] = group.labels.list(all=True)
+            else:
+                labels: [gitlab.v4.objects.GroupLabel] = []
         except Exception as e:
             print("Skipping group member import for group " + group.full_path + " due to error: " + str(e))
             continue
@@ -819,7 +884,7 @@ def _import_groups(gitea_api: pygitea, groups: [gitlab.v4.objects.Group]):
                 "location": "",
                 "username": name_clean(group.name),
                 "website": "",
-                "visibility": "internal"
+                "visibility": "private"
             })
             if import_response.ok:
                 print_info("Group " + name_clean(group.name) + " imported!")
@@ -872,6 +937,87 @@ def _import_group_labels(gitea_api: pygitea, labels: [gitlab.v4.objects.GroupLab
 # Import functions
 #
 
+def export_gitea_insert_action_sql(gitea_api: pygitea):
+    commit_size = 0
+    with open("/tmp/gitlab_to_gitea/insert_action.sql", "a") as f:
+        op_type = 5
+        is_private = True
+        for page in range(1, 11):
+            repos_response = gitea_api.get("/repos/search", params = {
+                "q": "",
+                "sort": "id",
+                "order": "asc",
+                "page": page,
+                "limit": 50
+            })
+            repos = json.loads(repos_response.text)
+            repos_length = len(repos["data"])
+            print(f"Found {repos_length} gitea repos in page {page}")
+            if repos_length <= 0:
+                break
+            for repo in repos["data"]:
+                repo_id = repo["id"]
+                repo_full_name = repo["full_name"]
+                repo_default_branch = repo['default_branch']
+                print(f"{repo_id}:{repo_full_name}, default branch: {repo_default_branch}")
+                for commit_page in range(1, 1001):
+                    commits_response = gitea_api.get(f"/repos/{repo_full_name}/commits", params = {
+                        "sha": repo_default_branch,
+                        "stat": False,
+                        "verification": False,
+                        "files": False,
+                        "page": commit_page,
+                        "limit": 50
+                    })
+                    commits = json.loads(commits_response.text)
+                    commits_length = len(commits)
+                    if commits_length <= 0:
+                        break
+                    commit_size += commits_length
+                    print(f"Found {str(commits_length)} commits in page {commit_page} at {repo_full_name} branch {repo_default_branch}")
+                    for commit in commits:
+                        if commit["committer"] is not None:
+                            user_id = commit["committer"]["id"]
+                        else:
+                            user_id = 1
+                        act_user_id = user_id
+                        comment_id = 0
+                        ref_name = f"ref/head/{repo_default_branch}"
+                        datetime_string = commit["created"]
+                        datetime_object = datetime.datetime.strptime(datetime_string, "%Y-%m-%dT%H:%M:%S%z")
+
+                        sha = commit["sha"]
+                        parent_sha = sha
+                        if commit["parents"] is not None and len(commit["parents"]) > 0:
+                            parent_sha = commit["parents"][0]["sha"]
+                        message = ""
+                        author_name = ""
+                        author_email = ""
+                        author_date = datetime_string
+                        committer_name = ""
+                        committer_email = ""
+                        committer_date = datetime_string
+                        if commit["commit"] is not None:
+                            message = commit["commit"]["message"].replace("\n", "\\n")
+                            message = message.replace("'", "''")
+                            if commit["commit"]["author"] is not None:
+                                author_name = commit["commit"]["author"]["name"]
+                                author_email = commit["commit"]["author"]["email"]
+                                author_date = commit["commit"]["author"]["date"]
+                            if commit["commit"]["committer"] is not None:
+                                committer_name = commit["commit"]["committer"]["name"]
+                                committer_email = commit["commit"]["committer"]["email"]
+                                committer_date = commit["commit"]["committer"]["date"]
+                            else:
+                                committer_name = author_name
+                                committer_email = author_email
+                                committer_date = author_date
+                        content = f"""'{{"Commits":[{{"Sha1":"{sha}","Message":"{message}","AuthorEmail":"{author_email}","AuthorName":"{author_name}","CommitterEmail":"{committer_email}","CommitterName":"{committer_name}","Timestamp":"{committer_date}"}}],"HeadCommit":{{"Sha1":"{sha}","Message":"{message}","AuthorEmail":"{author_email}","AuthorName":"{author_name}","CommitterEmail":"{committer_email}","CommitterName":"{committer_name}","{committer_date}"}},"CompareURL":"{repo_full_name}/compare/{parent_sha}...{sha}","Len":1}}'"""
+                        created_unix = datetime_object.timestamp()
+                        f.write(f"INSERT INTO action (user_id, op_type, act_user_id, repo_id, comment_id, ref_name, is_private, content, created_unix) VALUES ({user_id}, {op_type}, {act_user_id}, {repo_id}, {comment_id}, '{ref_name}', {is_private}, {content}, {created_unix});\n")
+    print_info(f"total commit {commit_size}")
+
+
 def import_users_groups(gitlab_api: gitlab.Gitlab, gitea_api: pygitea, users: List[gitlab.v4.objects.User], groups: List[gitlab.v4.objects.Group], notify=False):
     print("Found " + str(len(users)) + " gitlab users as user " + gitlab_api.user.username)
     print("Found " + str(len(groups)) + " gitlab groups as user " + gitlab_api.user.username)
@@ -895,15 +1041,25 @@ def import_projects(gitlab_api: gitlab.Gitlab, gitea_api: pygitea, projects: Lis
         
         try:
             collaborators: [gitlab.v4.objects.ProjectMember] = project.members.list(all=True)
-            labels: [gitlab.v4.objects.ProjectLabel] = project.labels.list(all=True)
-            milestones: [gitlab.v4.objects.ProjectMilestone] = project.milestones.list(all=True)
-            issues: [gitlab.v4.objects.ProjectIssue] = sorted(project.issues.list(all=True), key=lambda x: x.iid)
-
+            labels: [gitlab.v4.objects.ProjectLabel] = []
+            milestones: [gitlab.v4.objects.ProjectMilestone] = []
+            issues: [gitlab.v4.objects.ProjectIssue] = []
+            if project.issues_enabled:
+                labels: [gitlab.v4.objects.ProjectLabel] = project.labels.list(all=True)
+                milestones: [gitlab.v4.objects.ProjectMilestone] = project.milestones.list(all=True)
+                issues: [gitlab.v4.objects.ProjectIssue] = sorted(project.issues.list(all=True), key=lambda x: x.iid)
             print("Importing project " + name_clean(project.name) + " from owner " + name_clean(project.namespace['name']))
             print("Found " + str(len(collaborators)) + " collaborators for project " + name_clean(project.name))
             print("Found " + str(len(labels)) + " labels for project " + name_clean(project.name))
             print("Found " + str(len(milestones)) + " milestones for project " + name_clean(project.name))
             print("Found " + str(len(issues)) + " issues for project " + name_clean(project.name))
+            # TODO import wiki
+            wikis: [gitlab.v4.objects.Wiki] = []
+            if project.wiki_enabled:
+                wikis: [gitlab.v4.objects.Wiki] = project.wikis.list(all=True)
+                print("Found " + str(len(wikis)) + " wikis for project " + name_clean(project.name))
+            else:
+                print("wiki disabled for project " + name_clean(project.name))
 
         except Exception as e:
             print("This project failed: \n {}, \n reason {}: ".format(project.name, e))

@@ -11,14 +11,32 @@ This script support migrating the following data:
  - Users (no profile pictures)
  - Groups
  - Public SSH keys
+ - default branch commit activity
 
-Tested with Gitlab Version 13.0.6 and Gitea Version 1.11.6.
+Tested with Gitlab Version 10.2.4 and Gitea Version 1.24.2.
 
 ## Usage
 Change items in the config section of the script.
 
 Install all dependencies via `python -m pip install -r requirements.txt` and
 use python3 to execute the script.
+
+### dotenv
+Added `python-dotenv`, create `.env` with content as below:
+
+```conf
+GITEA_FALLBACK_GROUP_MEMBER=
+REPOSITORY_MIRROR=False
+GITLAB_URL=
+GITLAB_TOKEN=
+GITLAB_ADMIN_USER=''
+GITLAB_ADMIN_PASS=''
+GITEA_URL=
+GITEA_TOKEN=
+MIGRATE_BY_GROUPS=0
+TRUNCATE_GITEA=1
+GITLAB_ARCHIVE_MIGRATED_PROJECTS=0
+```
 
 ### How to use with venv
 To keep your local system clean, it might be helpful to store all Python dependencies in one folder.

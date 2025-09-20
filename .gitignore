@@ -123,3 +123,4 @@ dmypy.json
 
 migration-env/*
 .env
+.log
